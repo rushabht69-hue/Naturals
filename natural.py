@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
-Naturals First — Santa Catch 24/7 Multi-User Telegram Bot
-- Multiple numbers per Telegram chat
-- User-block scheduling: finish ALL plays for user 1, then user 2 ...
-- Global admin stats as BUTTON (admin sees extra button)
-- Remove number UI with confirmation
-- All options are buttons — no commands to type
-- Quiet worker loop with once-per-minute idle diagnostics
+Naturals First — Santa Catch 24/7 Multi-User Telegram Bot (Next.js Server Actions v2)
+- Updated for rewards.naturalicecreams.in Next.js Server Actions
+- 30–50 second random gap per play
+- Includes game_version: 2 and synthetic 60Hz movement trace
+- Multi-account per Telegram chat, sequential user-block scheduling
 """
 
 import os
+import re
 import sys
 import json
 import time
 import uuid
+import math
 import random
 import sqlite3
 import threading
@@ -30,18 +30,34 @@ BOT_TOKEN = os.environ.get(
     "9229948103:AAF-YQmW89XIYs0elO4E1kiTLB9NUNIsqzg"
 )
 
-API_BASE       = "https://api.famepilot.com"
-WEB_ORIGIN     = "https://rewards.naturalicecreams.in"
-LOYALTY_DOMAIN = "rewards.naturalicecreams.in"
-MIN_SCORE      = 100
-HOURLY_LIMIT   = 10
-PLAY_WAIT_MIN  = 30.8
-PLAY_WAIT_MAX  = 31.8
-OTP_COOLDOWN   = 20
+WEB_ORIGIN = "https://rewards.naturalicecreams.in"
+
+# Next.js Server Action hashes (captured 2026-12-31)
+ACTION_OTP_SEND    = "4024330a23d0446df658ea4110c0e09576eb457900"
+ACTION_OTP_VERIFY  = "78f62f260d65ebee7fcdcdf6f2dab8df7887f9996f"
+ACTION_GAME_START  = "00fedc5343ae67308eccb67274cdb3581025906338"
+ACTION_GAME_SUBMIT = "40c446939f8f8f7f1b839e861e9d4af703a1af6bb9"
+
+STATE_TREE_LOGIN = (
+    '%5B%22%22%2C%7B%22children%22%3A%5B%22login%22%2C%7B%22children%22%3A%5B'
+    '%22__PAGE__%22%2C%7B%7D%2Cnull%2Cnull%2C49314%5D%7D%2Cnull%2Cnull%2C49218'
+    '%5D%7D%2Cnull%2Cnull%2C49170%5D'
+)
+STATE_TREE_GAME = (
+    '%5B%22%22%2C%7B%22children%22%3A%5B%22(app)%22%2C%7B%22children%22%3A%5B'
+    '%22play%22%2C%7B%22children%22%3A%5B%22game%22%2C%7B%22children%22%3A%5B'
+    '%22__PAGE__%22%2C%7B%7D%2Cnull%2Cnull%2C162%5D%7D%2Cnull%2Cnull%2C98%5D'
+    '%7D%2Cnull%2Cnull%2C98%5D%7D%2Cnull%2Cnull%2C66%5D%7D%2Cnull%2Cnull%2C18%5D'
+)
+
+MIN_SCORE     = 100
+HOURLY_LIMIT  = 10
+PLAY_WAIT_MIN = 30.0   # 30–50s random gap per play
+PLAY_WAIT_MAX = 50.0
+OTP_COOLDOWN  = 20
 
 # ═══════════════════════════ ADMIN CONFIG ═════════════════════
 DEFAULT_ADMIN_ID = 5177144784
-
 _admin_env = os.environ.get("ADMIN_ID", "").strip()
 ADMIN_IDS = {DEFAULT_ADMIN_ID}
 if _admin_env:
@@ -61,21 +77,21 @@ else:
     DB_PATH = "naturals_bot.db"
 
 HEADERS_BASE = {
-    "accept": "*/*",
-    "accept-encoding": "gzip, deflate",
-    "accept-language": "en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7",
-    "content-type": "application/json",
-    "origin": WEB_ORIGIN,
-    "referer": WEB_ORIGIN + "/",
-    "sec-ch-ua": '"Mises";v="141", "Not?A_Brand";v="8", "Chromium";v="141"',
+    "Accept": "text/x-component",
+    "Accept-Language": "en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Connection": "keep-alive",
+    "Content-Type": "text/plain;charset=UTF-8",
+    "Origin": WEB_ORIGIN,
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
+    "User-Agent": (
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36"
+    ),
+    "sec-ch-ua": '"Chromium";v="158", "Google Chrome";v="158", "Not/A)Brand";v="99"',
     "sec-ch-ua-mobile": "?1",
     "sec-ch-ua-platform": '"Android"',
-    "sec-fetch-dest": "empty",
-    "sec-fetch-mode": "cors",
-    "sec-fetch-site": "cross-site",
-    "user-agent": ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
-                   "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"),
-    "x-loyalty-domain": LOYALTY_DOMAIN,
 }
 
 def log(msg):
@@ -140,7 +156,6 @@ def init_db():
         )
         """)
         conn.execute("CREATE INDEX IF NOT EXISTS idx_accounts_user ON accounts(user_id)")
-
         conn.execute("""
         CREATE TABLE IF NOT EXISTS plays (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -153,46 +168,8 @@ def init_db():
             ts REAL
         )
         """)
-        cols = [r[1] for r in conn.execute("PRAGMA table_info(plays)").fetchall()]
-        if "account_id" not in cols:
-            try:
-                conn.execute("ALTER TABLE plays ADD COLUMN account_id INTEGER")
-            except Exception:
-                pass
-
         conn.execute("CREATE INDEX IF NOT EXISTS idx_plays_ts ON plays(ts)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_plays_account_ts ON plays(account_id, ts)")
-
-        try:
-            old = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='users'").fetchone()
-            if old:
-                cnt = conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]
-                if cnt == 0:
-                    rows = conn.execute("SELECT * FROM users").fetchall()
-                    for r in rows:
-                        d = dict(r)
-                        conn.execute("""
-                            INSERT INTO accounts (user_id, phone, token, cookies, device_id,
-                            balance, total_claimed, session_valid, auto_play, last_error,
-                            last_login_ts, cooldown_until, created_at, updated_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """, (
-                            d.get("user_id"), d.get("phone"), d.get("token"), d.get("cookies"),
-                            d.get("device_id"), d.get("balance", 0), d.get("total_claimed", 0),
-                            d.get("session_valid", 1), d.get("auto_play", 1), d.get("last_error"),
-                            d.get("last_login_ts", 0), d.get("cooldown_until", 0),
-                            d.get("created_at"), d.get("updated_at")
-                        ))
-                    conn.execute("""
-                        UPDATE plays SET account_id = (
-                            SELECT id FROM accounts
-                            WHERE accounts.user_id = plays.user_id AND accounts.phone = plays.phone
-                        ) WHERE account_id IS NULL
-                    """)
-                    conn.commit()
-        except Exception as e:
-            log(f"migration error: {e}")
-
         conn.commit()
         conn.close()
 
@@ -372,151 +349,159 @@ def db_global_stats():
     since_24h = now - 86400
     with _db_lock:
         conn = db_conn()
-
-        total_users = conn.execute(
-            "SELECT COUNT(DISTINCT user_id) FROM accounts"
-        ).fetchone()[0]
-        total_accounts = conn.execute(
-            "SELECT COUNT(*) FROM accounts"
-        ).fetchone()[0]
-        active_accounts = conn.execute(
-            "SELECT COUNT(*) FROM accounts WHERE session_valid=1 AND auto_play=1"
-        ).fetchone()[0]
-        paused_accounts = conn.execute(
-            "SELECT COUNT(*) FROM accounts WHERE session_valid=1 AND auto_play=0"
-        ).fetchone()[0]
-        expired_accounts = conn.execute(
-            "SELECT COUNT(*) FROM accounts WHERE session_valid=0"
-        ).fetchone()[0]
-
-        plays_1h = conn.execute(
-            "SELECT COUNT(*) FROM plays WHERE ts>=? AND status='ok'", (since_1h,)
-        ).fetchone()[0]
-        pts_1h = conn.execute(
-            "SELECT COALESCE(SUM(points),0) FROM plays WHERE ts>=? AND status='ok'", (since_1h,)
-        ).fetchone()[0]
-        plays_24h = conn.execute(
-            "SELECT COUNT(*) FROM plays WHERE ts>=? AND status='ok'", (since_24h,)
-        ).fetchone()[0]
-        pts_24h = conn.execute(
-            "SELECT COALESCE(SUM(points),0) FROM plays WHERE ts>=? AND status='ok'", (since_24h,)
-        ).fetchone()[0]
-        plays_total = conn.execute(
-            "SELECT COUNT(*) FROM plays WHERE status='ok'"
-        ).fetchone()[0]
-        pts_total = conn.execute(
-            "SELECT COALESCE(SUM(points),0) FROM plays WHERE status='ok'"
-        ).fetchone()[0]
-        balance_total = conn.execute(
-            "SELECT COALESCE(SUM(balance),0) FROM accounts WHERE session_valid=1"
-        ).fetchone()[0]
-
+        total_users = conn.execute("SELECT COUNT(DISTINCT user_id) FROM accounts").fetchone()[0]
+        total_accounts = conn.execute("SELECT COUNT(*) FROM accounts").fetchone()[0]
+        active_accounts = conn.execute("SELECT COUNT(*) FROM accounts WHERE session_valid=1 AND auto_play=1").fetchone()[0]
+        paused_accounts = conn.execute("SELECT COUNT(*) FROM accounts WHERE session_valid=1 AND auto_play=0").fetchone()[0]
+        expired_accounts = conn.execute("SELECT COUNT(*) FROM accounts WHERE session_valid=0").fetchone()[0]
+        plays_1h = conn.execute("SELECT COUNT(*) FROM plays WHERE ts>=? AND status='ok'", (since_1h,)).fetchone()[0]
+        pts_1h = conn.execute("SELECT COALESCE(SUM(points),0) FROM plays WHERE ts>=? AND status='ok'", (since_1h,)).fetchone()[0]
+        plays_24h = conn.execute("SELECT COUNT(*) FROM plays WHERE ts>=? AND status='ok'", (since_24h,)).fetchone()[0]
+        pts_24h = conn.execute("SELECT COALESCE(SUM(points),0) FROM plays WHERE ts>=? AND status='ok'", (since_24h,)).fetchone()[0]
+        plays_total = conn.execute("SELECT COUNT(*) FROM plays WHERE status='ok'").fetchone()[0]
+        pts_total = conn.execute("SELECT COALESCE(SUM(points),0) FROM plays WHERE status='ok'").fetchone()[0]
+        balance_total = conn.execute("SELECT COALESCE(SUM(balance),0) FROM accounts WHERE session_valid=1").fetchone()[0]
         playing_now = conn.execute(
             "SELECT COUNT(DISTINCT p.account_id) FROM plays p "
             "INNER JOIN accounts a ON a.id = p.account_id "
             "WHERE p.ts>=? AND p.status='ok' AND a.session_valid=1 AND a.auto_play=1",
             (now - 120,)
         ).fetchone()[0]
-
         user_rows = conn.execute("""
-            SELECT user_id,
-                   COUNT(*) AS acc_cnt,
+            SELECT user_id, COUNT(*) AS acc_cnt,
                    SUM(CASE WHEN session_valid=1 AND auto_play=1 THEN 1 ELSE 0 END) AS active_cnt,
                    COALESCE(SUM(balance),0) AS bal
-            FROM accounts
-            GROUP BY user_id
-            ORDER BY acc_cnt DESC, user_id ASC
-            LIMIT 15
+            FROM accounts GROUP BY user_id ORDER BY acc_cnt DESC, user_id ASC LIMIT 15
         """).fetchall()
-        per_user = [dict(r) for r in user_rows]
-
         conn.close()
-
     return {
-        "total_users": total_users,
-        "total_accounts": total_accounts,
-        "active_accounts": active_accounts,
-        "paused_accounts": paused_accounts,
+        "total_users": total_users, "total_accounts": total_accounts,
+        "active_accounts": active_accounts, "paused_accounts": paused_accounts,
         "expired_accounts": expired_accounts,
         "plays_1h": plays_1h, "pts_1h": float(pts_1h or 0),
         "plays_24h": plays_24h, "pts_24h": float(pts_24h or 0),
         "plays_total": plays_total, "pts_total": float(pts_total or 0),
         "balance_total": float(balance_total or 0),
         "playing_now": playing_now,
-        "per_user": per_user,
+        "per_user": [dict(r) for r in user_rows],
     }
 
-# ═══════════════════════════ FAME API ═════════════════════════
-def build_headers(user_state):
-    h = dict(HEADERS_BASE)
-    h["x-device-id"] = user_state.get("device_id") or str(uuid.uuid4())
-    if user_state.get("token"):
-        h["authorization"] = f"Bearer {user_state['token']}"
-    cookies_raw = user_state.get("cookies")
+# ═══════════════════════════ NEXT.JS SERVER ACTIONS ═══════════
+def build_cookie_header(acc):
+    parts = []
+    cookies_raw = acc.get("cookies")
     if cookies_raw:
         try:
             cookies = json.loads(cookies_raw) if isinstance(cookies_raw, str) else cookies_raw
-            if isinstance(cookies, list) and cookies:
-                h["cookie"] = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+            if isinstance(cookies, list):
+                for c in cookies:
+                    if c.get("name") and c.get("value"):
+                        parts.append(f"{c['name']}={c['value']}")
         except Exception:
             pass
-    return h
+    if not any(p.startswith("loyalty_token=") for p in parts) and acc.get("token"):
+        parts.append(f"loyalty_token={acc['token']}")
+    if not any(p.startswith("loyalty_device=") for p in parts) and acc.get("device_id"):
+        parts.append(f"loyalty_device={acc['device_id']}")
+    return "; ".join(parts)
 
-def decode_response(r):
-    try:
-        d = r.json()
-        if isinstance(d, dict):
-            d["_status"] = r.status_code
-            return d
-    except Exception:
-        pass
-    raw = r.content
-    try:
-        d = json.loads(raw.decode("utf-8", errors="replace"))
-        if isinstance(d, dict):
-            d["_status"] = r.status_code
-            return d
-    except Exception:
-        pass
-    return {"_status": r.status_code, "_raw": raw[:400].decode("utf-8", errors="replace")}
+def parse_rsc_response(text):
+    """
+    Parse Next.js RSC response like:
+    0:{"a":"$@1","q":"","i":false,"b":"..."}
+    1:{"ok":true,"data":{...}}
+    Returns the parsed dict for line '1:' (or last JSON line).
+    """
+    result = None
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        m = re.match(r'^(\d+):(.*)$', line)
+        if m:
+            idx, body = m.group(1), m.group(2).strip()
+            if idx == "1" and (body.startswith("{") or body.startswith("[")):
+                try:
+                    return json.loads(body)
+                except Exception:
+                    pass
+            elif body.startswith("{"):
+                try:
+                    parsed = json.loads(body)
+                    if isinstance(parsed, dict) and ("ok" in parsed or "data" in parsed or "code" in parsed):
+                        result = parsed
+                except Exception:
+                    pass
+    if result is not None:
+        return result
+    return {"ok": False, "_raw": (text or "")[:300]}
 
-def is_auth_error(resp):
-    if not isinstance(resp, dict):
-        return False
-    if resp.get("_status") == 401:
-        return True
-    if resp.get("success") is False:
-        code = str(resp.get("code") or "").lower()
-        msg = str(resp.get("message") or resp.get("error") or "").lower()
-        if any(x in code for x in ("unauth", "token_expired", "invalid_token",
-                                   "session_expired", "login_required", "auth_expired")):
-            return True
-        if any(x in msg for x in ("unauthorized", "token expired", "invalid token",
-                                  "login again", "session expired", "please login")):
-            return True
-    return False
-
-def api_request(session, method, path, user_state, json_body=None, timeout=25):
-    url = API_BASE + path
-    headers = build_headers(user_state)
+def next_action_post(session, path, action_hash, state_tree, payload_obj, acc=None, timeout=25):
+    url = WEB_ORIGIN + path
+    headers = dict(HEADERS_BASE)
+    headers["next-action"] = action_hash
+    headers["next-router-state-tree"] = state_tree
+    if acc:
+        cookie_hdr = build_cookie_header(acc)
+        if cookie_hdr:
+            headers["Cookie"] = cookie_hdr
+    body_str = json.dumps(payload_obj, separators=(",", ":"))
     for attempt in range(1, 4):
         try:
-            r = session.request(method, url, headers=headers, json=json_body,
-                                timeout=timeout, proxies={"http": None, "https": None})
+            r = session.post(url, headers=headers, data=body_str, timeout=timeout,
+                             proxies={"http": None, "https": None})
             if r.status_code == 429 and attempt < 3:
                 time.sleep(2.0 * attempt + random.uniform(0, 0.5))
                 continue
             if r.status_code in (500, 502, 503, 504) and attempt < 3:
                 time.sleep(1.5 * attempt)
                 continue
-            return decode_response(r)
+            parsed = parse_rsc_response(r.text)
+            if isinstance(parsed, dict):
+                parsed["_http"] = r.status_code
+                parsed["_cookies"] = [
+                    {"name": c.name, "value": c.value, "domain": c.domain, "path": c.path}
+                    for c in session.cookies
+                ]
+            return parsed
         except Exception as e:
             if attempt == 3:
-                return {"_status": 0, "_error": str(e)[:160]}
+                return {"ok": False, "_http": 0, "_error": str(e)[:160]}
             time.sleep(1.2 * attempt)
-    return {"_status": 0, "_error": "max retries"}
+    return {"ok": False, "_http": 0, "_error": "max retries"}
 
-def generate_plausible_stats(cfg):
+def is_auth_error(resp):
+    if not isinstance(resp, dict):
+        return False
+    if resp.get("_http") == 401 or resp.get("status") == 401:
+        return True
+    code = str(resp.get("code") or "").lower()
+    msg = str(resp.get("message") or "").lower()
+    if any(x in code for x in ("unauth", "token_expired", "invalid_token", "session_expired", "login_required")):
+        return True
+    if any(x in msg for x in ("unauthorized", "token expired", "invalid token", "login again", "session expired")):
+        return True
+    return False
+
+def generate_smooth_trace(total_ticks=1800):
+    """Generate a plausible 60Hz horizontal movement trace [tick, x]."""
+    moves = []
+    x = random.randint(-12, 12)
+    target = random.randint(-380, 380)
+    tick = 0
+    while tick < total_ticks:
+        if abs(target - x) < 18 or random.random() < 0.03:
+            target = random.randint(-415, 375)
+        step = max(-26, min(26, int((target - x) * random.uniform(0.08, 0.22))))
+        if step == 0:
+            tick += random.randint(2, 12)
+            continue
+        x = max(-420, min(380, x + step))
+        moves.append([tick, x])
+        tick += random.randint(1, 2)
+    return {"v": 1, "moves": moves}
+
+def generate_plausible_payload(session_tok, cfg, game_version=2, seconds=30, tick_rate=60):
     cfg = cfg or {}
     max_stack = int(cfg.get("max_stack", 4) or 4)
     combo_step = int(cfg.get("combo_step", 4) or 4)
@@ -528,22 +513,30 @@ def generate_plausible_stats(cfg):
 
     serves = random.randint(7, 9)
     total_catches = serves * max_stack
-    golds = random.randint(1, 2)
-    scoops = total_catches - golds
+    golds = random.randint(2, 4)
+    scoops = max(0, total_catches - golds)
     coal_hits = random.randint(0, 1)
-    misses = random.randint(22, 30)
-    top_streak = min(random.randint(8, 12), total_catches)
+    misses = random.randint(16, 26)
+    top_streak = min(random.randint(6, 12), total_catches)
 
     base = scoops * p_scoop + golds * p_gold + serves * p_serve + coal_hits * p_coal
     combo_bonus = sum(i // combo_step for i in range(top_streak)) + golds * 2
     score = int(round(base + combo_bonus))
-    if score < MIN_SCORE + 2:
-        score = MIN_SCORE + 5
+    if score < MIN_SCORE + 4:
+        score = MIN_SCORE + random.randint(5, 18)
 
+    total_ticks = int(seconds * tick_rate)
     return {
-        "score": score, "scoops": int(scoops), "golds": int(golds),
-        "coal_hits": int(coal_hits), "serves": int(serves),
-        "top_streak": int(top_streak), "misses": int(misses),
+        "score": score,
+        "scoops": int(scoops),
+        "golds": int(golds),
+        "coal_hits": int(coal_hits),
+        "serves": int(serves),
+        "top_streak": int(top_streak),
+        "misses": int(misses),
+        "session": session_tok,
+        "game_version": int(game_version),
+        "trace": generate_smooth_trace(total_ticks),
     }
 
 # ═══════════════════════════ TELEGRAM BOT ═════════════════════
@@ -551,7 +544,6 @@ bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
 
 pending = {}
 pending_lock = threading.Lock()
-
 otp_cooldown_lock = threading.Lock()
 otp_last_request = {}
 
@@ -609,7 +601,7 @@ def notify_expired(user_id, phone, msg_id=None):
         "   ⚠️  𝕊𝕖𝕤𝕤𝕚𝕠𝕟 𝔼𝕩𝕡𝕚𝕣𝕖𝕕  ⚠️\n"
         "╚══════════════════════╝\n\n"
         f"📱 <code>{mask_phone(phone)}</code> session has expired.\n"
-        "🔐 Tap <b>🔐 𝕃𝕠𝕘𝕚𝕟 / 𝔸𝕕𝕕 ℕ𝕦𝕞𝕓𝕖𝕣</b> to re-login and keep earning."
+        "🔐 Tap <b>🔐 𝕃𝕠𝕘𝕚𝕟 / 𝔸𝕕𝕕 ℕ𝕦𝕞𝕓𝕖𝕣</b> to re-login."
     )
     if msg_id:
         edit_msg(user_id, msg_id, text)
@@ -629,17 +621,17 @@ def format_account_stats(acc):
         reset_txt = f"✅ <b>{remaining}</b> play(s) ready in next cycle"
     bal = float(acc.get("balance") or 0)
     claimed = float(acc.get("total_claimed") or 0)
-    status = "🟢 𝔸𝕔𝕥𝕚𝕧𝕖" if acc.get("session_valid") else "🔴 𝔼𝕩𝖕𝖎𝖗𝖊𝖉"
+    status = "🟢 𝔸𝕔𝕥𝕚𝕧𝕖" if acc.get("session_valid") else "🔴 𝔼𝕩𝕡𝕚𝕣𝕖𝕕"
     auto = "🟢 𝕆ℕ" if acc.get("auto_play") else "🔴 𝕆𝔽𝔽"
     bar = progress_bar(used_hr, HOURLY_LIMIT)
     text = (
         f"📱 𝕹𝖚𝖒𝖇𝖊𝖗 : <code>{mask_phone(acc.get('phone'))}</code>\n"
         f"🔐 𝕾𝖊𝖘𝖘𝖎𝖔𝖓 : {status}\n"
-        f"⏯ 𝔸𝕦𝕥𝕡𝕝𝖆𝖞 : {auto}\n"
+        f"⏯ 𝔸𝕦𝕥𝕠𝕡𝕝𝕒𝕪 : {auto}\n"
         "────────────────────────\n"
         f"💳 𝔹𝕒𝕝𝕒𝕟𝕔𝕖 : <b>{bal:.0f} pts</b> <i>(₹{bal/100:.2f})</i>\n"
         f"🏆 𝕮𝖑𝖆𝖎𝖒𝖊𝖉 𝕓𝕠𝖙 : <b>{claimed:.0f} pts</b> <i>(₹{claimed/100:.2f})</i>\n"
-        f"🕒 𝕃𝖆𝖘𝖙 𝟝𝖍 : <b>{claimed_5h:.0f} pts</b> <i>(₹{claimed_5h/100:.2f})</i>\n"
+        f"🕒 𝕃𝕒𝕤𝖙 𝟝𝖍 : <b>{claimed_5h:.0f} pts</b> <i>(₹{claimed_5h/100:.2f})</i>\n"
         "────────────────────────\n"
         f"⏱ 𝕳𝖔𝖚𝖗𝖑𝖞 : {bar} <b>{used_hr}/{HOURLY_LIMIT}</b>\n"
         f"{reset_txt}"
@@ -674,8 +666,7 @@ def update_account_status(acc, text):
 # ═══════════════════════════ BUTTON HANDLERS ══════════════════
 def fn_login_start(m):
     with otp_cooldown_lock:
-        keys_to_remove = [k for k in otp_last_request if k[0] == m.chat.id]
-        for k in keys_to_remove:
+        for k in [k for k in otp_last_request if k[0] == m.chat.id]:
             otp_last_request.pop(k, None)
     with pending_lock:
         pending[m.chat.id] = {"stage": "phone", "ts": time.time()}
@@ -690,16 +681,15 @@ def fn_login_start(m):
 def fn_stats(m):
     accounts = db_get_accounts_by_user(m.chat.id)
     if not accounts:
-        send(m.chat.id, "❌ 𝕹𝖔 𝖘𝖊𝖘𝖘𝖎𝖔𝖓 𝖋𝖔𝖚𝖓𝖉.\nTap 🔐 𝕃𝖔𝖌𝖎𝖓 / 𝔸𝕕𝖉 ℕ𝖚𝖒𝖇𝖊𝖗.", kb_main(m.chat.id))
+        send(m.chat.id, "❌ 𝕹𝖔 𝖘𝖊𝖘𝖘𝖎𝖔𝖓 𝖋𝖔𝖚𝖓𝖉.\nTap 🔐 𝕃𝕠𝕘𝕚𝕟 / 𝔸𝕕𝖉 ℕ𝖚𝖒𝖇𝖊𝖗.", kb_main(m.chat.id))
         return
     header = (
         "╔══════════════════════╗\n"
         f"   📊  {ufont('MY STATS')}\n"
         "╚══════════════════════╝\n\n"
     )
-    blocks = [format_account_stats(acc) for acc in accounts]
     current = header
-    for block in blocks:
+    for block in [format_account_stats(acc) for acc in accounts]:
         addition = ("\n\n──────────\n\n" if current != header else "") + block
         if len(current) + len(addition) > 4000:
             send(m.chat.id, current, None)
@@ -709,16 +699,6 @@ def fn_stats(m):
     if current:
         send(m.chat.id, current, kb_main(m.chat.id))
 
-def fetch_balance(user):
-    s = requests.Session(); s.trust_env = False
-    r = api_request(s, "GET", "/loyalty/public/home/", user)
-    if not r or not r.get("success"):
-        if is_auth_error(r):
-            return None, "auth"
-        return None, None
-    pts = (r.get("data") or {}).get("points") or {}
-    return float(pts.get("balance", 0) or 0), r.get("data")
-
 def fn_refresh(m):
     accounts = db_get_accounts_by_user(m.chat.id)
     if not accounts:
@@ -726,19 +706,13 @@ def fn_refresh(m):
         return
     lines = []
     for acc in accounts:
-        bal, data = fetch_balance(acc)
-        if bal is None:
-            if data == "auth":
-                if db_mark_session_invalid(acc["id"], "refresh auth error", expected_token=acc.get("token")):
-                    notify_expired(m.chat.id, acc.get("phone"))
-            lines.append(f"📱 {mask_phone(acc.get('phone'))}: ⚠️ error")
-        else:
-            db_update_balance(acc["id"], bal)
-            lines.append(f"📱 {mask_phone(acc.get('phone'))}: <b>{bal:.0f} pts</b> <i>(₹{bal/100:.2f})</i>")
+        bal = float(acc.get("balance") or 0)
+        lines.append(f"📱 {mask_phone(acc.get('phone'))}: <b>{bal:.0f} pts</b> <i>(₹{bal/100:.2f})</i>")
     send(m.chat.id,
          "╭──────────────────────╮\n"
-         f"  🔄 {ufont('Balance Updated')}\n"
-         "╰──────────────────────╯\n\n" + "\n".join(lines),
+         f"  🔄 {ufont('Balance Summary')}\n"
+         "╰──────────────────────╯\n\n" + "\n".join(lines) +
+         "\n\n<i>Balances update automatically after each play.</i>",
          kb_main(m.chat.id))
 
 def fn_toggle(m):
@@ -752,9 +726,7 @@ def fn_toggle(m):
          "╭──────────────────────╮\n"
          f"  ⏯ {ufont('Autoplay')}\n"
          "╰──────────────────────╯\n\n"
-         f"𝕾𝖙𝖆𝖙𝖚𝖘 : <b>{state}</b> for all {len(accounts)} number(s)\n\n"
-         + ("✅ Bot will play automatically for every linked number."
-            if new_val else "⏸ All numbers paused."),
+         f"𝕾𝖙𝖆𝖙𝖚𝖘 : <b>{state}</b> for all {len(accounts)} number(s)",
          kb_main(m.chat.id))
 
 def fn_remove_menu(m):
@@ -770,44 +742,30 @@ def fn_remove_menu(m):
          "╭──────────────────────╮\n"
          f"  🗑 {ufont('Remove Number')}\n"
          "╰──────────────────────╯\n\n"
-         "𝕾𝖊𝖑𝖊𝖈𝖙 𝖆 𝖓𝖚𝖒𝖇𝖊𝖗 𝖙𝖔 𝖗𝖊𝖒𝖔𝖛𝖊:",
-         k)
+         "𝕾𝖊𝖑𝖊𝖈𝖙 𝖆 𝖓𝖚𝖒𝖇𝖊𝖗 𝖙𝖔 𝖗𝖊𝖒𝖔𝖛𝖊:", k)
 
 def fn_globalstats(m):
     if not is_admin(m.chat.id):
         send(m.chat.id, "⛔ 𝔸𝕕𝕞𝕚𝕟 𝕠𝕟𝕝𝕪.", kb_main(m.chat.id))
         return
-
     s = db_global_stats()
     text = (
         "╔══════════════════════╗\n"
         f"  🌐 {ufont('GLOBAL STATS')}\n"
         "╚══════════════════════╝\n\n"
-        f"👥 𝕋𝕠𝕥𝖆𝖑 𝕦𝖘𝖊𝖗𝖘 : <b>{s['total_users']}</b>\n"
-        f"📱 𝕋𝕠𝕥𝖆𝖑 𝕒𝕔𝕔𝕠𝖚𝖓𝖙𝖘 : <b>{s['total_accounts']}</b>\n"
+        f"👥 Users : <b>{s['total_users']}</b> | 📱 Accounts : <b>{s['total_accounts']}</b>\n"
+        f"🟢 Active : <b>{s['active_accounts']}</b> | ⏸ Paused : <b>{s['paused_accounts']}</b> | 🔴 Expired : <b>{s['expired_accounts']}</b>\n"
+        f"🎮 Playing (2m) : <b>{s['playing_now']}</b>\n"
         "────────────────────────\n"
-        f"🟢 𝔸𝖈𝖙𝖎𝖛𝖊 (ON) : <b>{s['active_accounts']}</b>\n"
-        f"⏸ ℙ𝕒𝕦𝖘𝖊𝖉 : <b>{s['paused_accounts']}</b>\n"
-        f"🔴 𝔼𝕩𝖕𝖎𝖗𝖊𝖉 : <b>{s['expired_accounts']}</b>\n"
-        f"🎮 ℙ𝕝𝖆𝖞𝖎𝖓𝖌 𝖓𝖔𝖜 (2m) : <b>{s['playing_now']}</b>\n"
-        "────────────────────────\n"
-        f"⏱ 𝕃𝕒𝖘𝖙 𝟙𝕙 : <b>{s['plays_1h']}</b> plays • <b>{s['pts_1h']:.0f} pts</b>\n"
-        f"📅 𝕃𝕒𝖘𝖙 𝟚𝟜𝕙 : <b>{s['plays_24h']}</b> plays • <b>{s['pts_24h']:.0f} pts</b>\n"
-        f"🏆 𝕋𝕠𝖙𝖆𝖑 : <b>{s['plays_total']}</b> plays • <b>{s['pts_total']:.0f} pts</b>\n"
-        "────────────────────────\n"
-        f"💰 𝔹𝖆𝖑𝖆𝖓𝖈𝖊 (active) : <b>{s['balance_total']:.0f} pts</b> "
-        f"<i>(₹{s['balance_total']/100:.2f})</i>\n"
+        f"⏱ Last 1h : <b>{s['plays_1h']}</b> plays • <b>{s['pts_1h']:.0f} pts</b>\n"
+        f"📅 Last 24h : <b>{s['plays_24h']}</b> plays • <b>{s['pts_24h']:.0f} pts</b>\n"
+        f"🏆 Total : <b>{s['plays_total']}</b> plays • <b>{s['pts_total']:.0f} pts</b>\n"
+        f"💰 Balance : <b>{s['balance_total']:.0f} pts</b> <i>(₹{s['balance_total']/100:.2f})</i>\n"
     )
-
     if s["per_user"]:
-        text += "\n👥 𝕋𝖔𝖕 𝖚𝖘𝖊𝖗𝖘 𝖇𝖞 𝖆𝖈𝖈𝖔𝖚𝖓𝖙 𝖈𝖔𝖚𝖓𝖙 :\n"
+        text += "\n👥 Top users:\n"
         for u in s["per_user"]:
-            text += (
-                f"  • <code>{u['user_id']}</code> → "
-                f"<b>{u['acc_cnt']}</b> acc (<b>{u['active_cnt']}</b> active) • "
-                f"{float(u['bal']):.0f} pts\n"
-            )
-
+            text += f"  • <code>{u['user_id']}</code> → <b>{u['acc_cnt']}</b> acc ({u['active_cnt']} on) • {float(u['bal']):.0f} pts\n"
     send(m.chat.id, text, kb_main(m.chat.id))
 
 # ═══════════════════════════ CALLBACK HANDLERS ════════════════
@@ -831,14 +789,9 @@ def cb_remove_select(call):
         bot.edit_message_text(
             f"⚠️ {ufont('Confirm Removal')}\n\n"
             f"📱 <code>{mask_phone(acc['phone'])}</code>\n"
-            f"💳 {float(acc.get('balance') or 0):.0f} pts\n"
-            f"🏆 Claimed : {float(acc.get('total_claimed') or 0):.0f} pts\n\n"
-            "Bot will stop playing for this number and unlink it. "
-            "Historical plays remain in global stats.",
-            chat_id=call.message.chat.id,
-            message_id=call.message.message_id,
-            reply_markup=k,
-            parse_mode="HTML"
+            f"💳 {float(acc.get('balance') or 0):.0f} pts",
+            chat_id=call.message.chat.id, message_id=call.message.message_id,
+            reply_markup=k, parse_mode="HTML"
         )
     except Exception as e:
         log(f"edit remove menu error: {e}")
@@ -858,24 +811,17 @@ def cb_remove_confirm(call):
     phone = acc["phone"]
     status_msg_id = acc.get("status_msg_id")
     owner_id = acc["user_id"]
-
     db_delete_account(acc_id)
-
     if status_msg_id:
         try:
             bot.delete_message(owner_id, status_msg_id)
         except Exception:
             pass
-
     remaining = len(db_get_accounts_by_user(call.from_user.id))
     try:
         bot.edit_message_text(
-            f"✅ {ufont('Removed')}\n\n"
-            f"📱 <code>{mask_phone(phone)}</code> has been unlinked.\n"
-            f"📊 𝕹𝖚𝖒𝖇𝖊𝖗𝖘 𝖗𝖊𝖒𝖆𝖎𝖓𝖎𝖓𝖌 : <b>{remaining}</b>\n\n"
-            "You can re-add it anytime via 🔐 Login / Add Number.",
-            chat_id=call.message.chat.id,
-            message_id=call.message.message_id,
+            f"✅ {ufont('Removed')}\n📱 <code>{mask_phone(phone)}</code> unlinked.\nRemaining: <b>{remaining}</b>",
+            chat_id=call.message.chat.id, message_id=call.message.message_id,
             parse_mode="HTML"
         )
     except Exception as e:
@@ -885,21 +831,15 @@ def cb_remove_confirm(call):
 @bot.callback_query_handler(func=lambda call: call.data == "rmx")
 def cb_remove_cancel(call):
     try:
-        bot.edit_message_text(
-            "❌ ℂ𝕒𝕟𝕔𝕖𝕝𝕝𝕖𝕕.",
-            chat_id=call.message.chat.id,
-            message_id=call.message.message_id,
-        )
-    except Exception as e:
-        log(f"edit remove cancel error: {e}")
+        bot.edit_message_text("❌ ℂ𝕒𝕟𝕔𝕖𝕝𝕝𝕖𝕕.", chat_id=call.message.chat.id, message_id=call.message.message_id)
+    except Exception:
+        pass
     bot.answer_callback_query(call.id)
 
 # ═══════════════════════════ WORKER ═══════════════════════════
 def process_one_play(account_id):
     acc = db_get_account(account_id)
-    if not acc:
-        return False
-    if not acc.get("session_valid") or not acc.get("auto_play"):
+    if not acc or not acc.get("session_valid") or not acc.get("auto_play"):
         return False
     if float(acc.get("cooldown_until") or 0) > time.time():
         return False
@@ -909,100 +849,103 @@ def process_one_play(account_id):
     user_id = acc["user_id"]
     phone = acc["phone"]
     token_snapshot = acc.get("token")
-    s = requests.Session(); s.trust_env = False
+    s = requests.Session()
+    s.trust_env = False
 
+    # 1. Start Game
     st = None
     for attempt in range(1, 4):
-        st = api_request(s, "POST", "/loyalty/public/games/santa-catch/start/", acc, json_body={})
+        st = next_action_post(s, "/play/game", ACTION_GAME_START, STATE_TREE_GAME, [], acc=acc)
         if is_auth_error(st):
             if db_mark_session_invalid(account_id, "start auth error", expected_token=token_snapshot):
                 notify_expired(user_id, phone)
             return False
-        if st and st.get("success"):
+        if st and st.get("ok"):
             break
         code = str((st or {}).get("code") or "").lower()
         msg = str((st or {}).get("message") or "").lower()
-        if any(x in code for x in ("session", "active", "already", "invalid")) or "session" in msg:
+        if any(x in code for x in ("session", "active", "already")) or "session" in msg:
             log(f"acc {account_id} start retry {attempt}: {code} {msg[:60]}")
-            update_account_status(acc, f"⚠️ Start retry {attempt}... waiting 35s for old session")
+            update_account_status(acc, f"⚠️ Start retry {attempt}... waiting 35s")
             time.sleep(35)
             continue
-        if (st or {}).get("_status") == 429 or "limit" in msg or "already" in code:
+        if (st or {}).get("_http") == 429 or "limit" in msg:
             db_set_cooldown(account_id, 300)
-            update_account_status(acc, "⏸ Hourly limit or rate limit. Cooldown 5m.")
+            update_account_status(acc, "⏸ Limit reached. Cooldown 5m.")
             return False
-        log(f"acc {account_id} start fail: {code} {msg[:60]}")
-        time.sleep(2)
+        log(f"acc {account_id} start fail: {str(st)[:180]}")
+        time.sleep(3)
         return False
     else:
-        log(f"acc {account_id} start failed after retries")
         return False
 
     d = st.get("data") or {}
     tok = d.get("session")
     cfg = d.get("config") or {}
+    seconds = int(d.get("seconds", 30) or 30)
+    tick_rate = int(d.get("tick_rate", 60) or 60)
+    game_version = int(d.get("game_version", 2) or 2)
     if not tok:
+        log(f"acc {account_id} start missing session token")
         return False
 
+    # 2. Random 30–50s wait so score submission looks natural
+    wait_s = random.uniform(PLAY_WAIT_MIN, PLAY_WAIT_MAX)
     used = db_plays_last_hour(account_id)
     update_account_status(
         acc,
         f"🎮 Playing...\n⏱ Hourly: {progress_bar(used, HOURLY_LIMIT)} {used}/{HOURLY_LIMIT}\n"
-        f"⏳ Waiting {int(PLAY_WAIT_MIN)}s..."
+        f"⏳ Waiting {wait_s:.1f}s before submit..."
     )
-
-    wait_s = random.uniform(PLAY_WAIT_MIN, PLAY_WAIT_MAX)
     time.sleep(wait_s)
 
-    stats = generate_plausible_stats(cfg)
-    stats["session"] = tok
-    stats["device_id"] = acc["device_id"]
+    # 3. Submit Score with v2 trace
+    payload = generate_plausible_payload(tok, cfg, game_version=game_version,
+                                         seconds=seconds, tick_rate=tick_rate)
+    res = next_action_post(s, "/play/game", ACTION_GAME_SUBMIT, STATE_TREE_GAME, [payload], acc=acc)
 
-    res = api_request(s, "POST", "/loyalty/public/games/santa-catch/play/", acc, json_body=stats)
-    if isinstance(res, dict) and not res.get("success") and res.get("code") == "too_fast":
-        time.sleep(2.5 + random.uniform(0, 1.0))
-        res = api_request(s, "POST", "/loyalty/public/games/santa-catch/play/", acc, json_body=stats)
+    if isinstance(res, dict) and not res.get("ok") and str(res.get("code") or "").lower() == "too_fast":
+        time.sleep(3.0 + random.uniform(0.5, 2.0))
+        res = next_action_post(s, "/play/game", ACTION_GAME_SUBMIT, STATE_TREE_GAME, [payload], acc=acc)
 
     if is_auth_error(res):
         if db_mark_session_invalid(account_id, "play auth error", expected_token=token_snapshot):
             notify_expired(user_id, phone)
         return False
 
-    if res and res.get("success"):
+    if res and res.get("ok"):
         dd = res.get("data") or {}
-        pts = float(dd.get("points", 0) or 0)
+        pts = float(dd.get("points", dd.get("earned", 0)) or 0)
+        new_bal = dd.get("balance")
         db_add_claimed(account_id, pts)
-        db_log_play(account_id, user_id, phone, stats["score"], pts, "ok")
-        bal, _ = fetch_balance(acc)
-        if bal is not None:
-            db_update_balance(account_id, bal)
+        db_log_play(account_id, user_id, phone, payload["score"], pts, "ok")
+        if new_bal is not None:
+            db_update_balance(account_id, float(new_bal))
         else:
-            old = float(acc.get("balance") or 0)
-            db_update_balance(account_id, old + pts)
+            db_update_balance(account_id, float(acc.get("balance") or 0) + pts)
         used_after = db_plays_last_hour(account_id)
         update_account_status(
             acc,
-            f"✅ Play ok • score {stats['score']} • +{pts:.0f} pts\n"
+            f"✅ Play ok • score {payload['score']} • +{pts:.0f} pts (wait {wait_s:.1f}s)\n"
             f"⏱ Hourly: {progress_bar(used_after, HOURLY_LIMIT)} {used_after}/{HOURLY_LIMIT}"
         )
         return True
     else:
         code = str((res or {}).get("code") or "").lower()
         msg = str((res or {}).get("message") or "").lower()
-        db_log_play(account_id, user_id, phone, stats["score"], 0, code or "fail")
-        log(f"acc {account_id} play fail: {code} {msg[:60]}")
+        db_log_play(account_id, user_id, phone, payload["score"], 0, code or "fail")
+        log(f"acc {account_id} submit fail: {code} {msg[:100]}")
         if code in ("already_played", "limit_reached") or "limit" in msg or "come back" in msg:
             db_set_cooldown(account_id, 300)
             update_account_status(acc, "⏸ Limit reached. Cooldown 5m.")
-        elif code == "score_implausible":
+        elif code in ("score_implausible", "score_too_low", "invalid_trace"):
             db_set_cooldown(account_id, 600)
-            update_account_status(acc, "⏸ Score flagged. Cooldown 10m.")
+            update_account_status(acc, f"⏸ {code}. Cooldown 10m.")
         else:
-            update_account_status(acc, f"⚠️ Play failed: {code or msg[:30]}")
+            update_account_status(acc, f"⚠️ Submit failed: {code or msg[:40]}")
         return False
 
 def _why_skip(acc_id):
-    """Return a short reason string if this account cannot play right now, else None."""
     fresh = db_get_account(acc_id)
     if not fresh:
         return "deleted"
@@ -1019,7 +962,7 @@ def _why_skip(acc_id):
     return None
 
 def worker_loop():
-    log("Worker loop started")
+    log("Worker loop started (Next.js Server Actions v2, 30–50s gap)")
     last_skip_log = 0
     while True:
         try:
@@ -1031,7 +974,6 @@ def worker_loop():
             user_accounts = {}
             for acc in accounts:
                 user_accounts.setdefault(acc["user_id"], []).append(acc)
-
             user_order = sorted(
                 user_accounts.keys(),
                 key=lambda uid: min(a["id"] for a in user_accounts[uid])
@@ -1042,8 +984,6 @@ def worker_loop():
 
             for uid in user_order:
                 accs = user_accounts[uid]
-
-                # Pre-flight: only log START if at least one account is eligible
                 eligible = []
                 for acc in accs:
                     reason = _why_skip(acc["id"])
@@ -1051,52 +991,39 @@ def worker_loop():
                         eligible.append(acc)
                     else:
                         skip_reasons.append(f"u{uid}/acc{acc['id']}: {reason}")
-
                 if not eligible:
                     continue
 
                 attempts = {}
                 log(f"=== User {uid} block START ({len(eligible)}/{len(accs)} eligible) ===")
-
                 while True:
                     block_played = False
                     for acc in accs:
                         acc_id = acc["id"]
-                        if attempts.get(acc_id, 0) >= 3:
+                        if attempts.get(acc_id, 0) >= 3 or _why_skip(acc_id) is not None:
                             continue
-                        if _why_skip(acc_id) is not None:
-                            continue
-
                         try:
                             ok = process_one_play(acc_id)
                             processed_any = True
                             block_played = True
-                            if ok:
-                                attempts[acc_id] = 0
-                            else:
-                                attempts[acc_id] = attempts.get(acc_id, 0) + 1
+                            attempts[acc_id] = 0 if ok else attempts.get(acc_id, 0) + 1
                             log(f"user {uid} acc {acc_id} play {'ok' if ok else 'fail'}")
                         except Exception as e:
                             log(f"worker acc {acc_id} error: {e}")
                             traceback.print_exc()
                             attempts[acc_id] = attempts.get(acc_id, 0) + 1
                             block_played = True
-
-                        time.sleep(1.5)
-
+                        time.sleep(2.0)
                     if not block_played:
                         break
-
                 log(f"=== User {uid} block END ===")
 
-            # Rate-limited diagnostic: one line per minute when idle
             if not processed_any:
                 now = time.time()
                 if now - last_skip_log > 60 and skip_reasons:
                     log("idle: " + " | ".join(skip_reasons[:8]))
                     last_skip_log = now
                 time.sleep(15)
-
         except Exception as e:
             log(f"worker loop error: {e}")
             traceback.print_exc()
@@ -1106,28 +1033,13 @@ def worker_loop():
 @bot.message_handler(commands=["start"])
 def cmd_start(m):
     clear_pending(m.chat.id)
-    extra = ""
-    if is_admin(m.chat.id):
-        extra = (
-            f"\n🔑 <b>Admin menu</b> visible below:\n"
-            f"• {BTN_GSTATS} — bot-wide stats\n"
-        )
     send(m.chat.id,
          "╔══════════════════════╗\n"
          f"  🍦 {ufont('Naturals Santa Catch Bot')}\n"
          "╚══════════════════════╝\n\n"
-         "🎄 Earn points automatically every hour with <b>Santa Catch</b>.\n\n"
-         "You can link <b>multiple numbers</b>. Plays run sequentially in "
-         "<b>11-minute user slots</b>:\n"
-         "  user 1 plays all their accounts → user 2 plays → …\n\n"
-         "Use the buttons below:\n"
-         f"• {BTN_STATS} — check all numbers & progress\n"
-         f"• {BTN_LOGIN} — add another number via OTP\n"
-         f"• {BTN_REFRESH} — update balances\n"
-         f"• {BTN_AUTO} — pause / resume all numbers\n"
-         f"• {BTN_REMOVE} — unlink a number\n"
-         + extra + "\n"
-         "🔒 Every user has private sessions.",
+         "🎄 Updated for Next.js Server Actions v2.\n"
+         f"⏱ Random gap: <b>{int(PLAY_WAIT_MIN)}–{int(PLAY_WAIT_MAX)}s</b> per play.\n\n"
+         f"• {BTN_STATS}\n• {BTN_LOGIN}\n• {BTN_REFRESH}\n• {BTN_AUTO}\n• {BTN_REMOVE}",
          kb_main(m.chat.id))
 
 @bot.message_handler(commands=["globalstats", "gstats"])
@@ -1137,13 +1049,8 @@ def cmd_globalstats(m):
 @bot.message_handler(content_types=["text"])
 def handle_text(m):
     txt = (m.text or "").strip()
-
     if txt == BTN_CANCEL:
         clear_pending(m.chat.id)
-        with otp_cooldown_lock:
-            keys_to_remove = [k for k in otp_last_request if k[0] == m.chat.id]
-            for k in keys_to_remove:
-                otp_last_request.pop(k, None)
         send(m.chat.id, "❌ ℂ𝕒𝕟𝕔𝕖𝕝𝕝𝕖𝕕.", kb_main(m.chat.id))
         return
     if txt == BTN_STATS:   fn_stats(m); return
@@ -1155,72 +1062,49 @@ def handle_text(m):
 
     with pending_lock:
         st = pending.get(m.chat.id)
-
     if not st:
-        send(m.chat.id,
-             "👆 ℙ𝕝𝖊𝖆𝖘𝖊 𝕦𝖘𝖊 𝖙𝖍𝖊 𝕓𝖚𝖙𝖙𝖔𝖓𝖘 𝖇𝖊𝖑𝖔𝖜.",
-             kb_main(m.chat.id))
+        send(m.chat.id, "👆 Use the buttons below.", kb_main(m.chat.id))
         return
 
     stage = st.get("stage")
-
     if stage == "phone":
         phone = "".join(ch for ch in txt if ch.isdigit())[-10:]
         if len(phone) != 10:
-            send(m.chat.id, "❌ 𝕀𝕟𝕧𝕒𝕝𝖎𝖉 𝕟𝖚𝖒𝖇𝖊𝖗.\nSend a 10-digit number or tap Cancel.", kb_cancel())
+            send(m.chat.id, "❌ Invalid 10-digit number.", kb_cancel())
             return
 
         key = (m.chat.id, phone)
         with otp_cooldown_lock:
-            last_req = otp_last_request.get(key, 0)
-            diff = time.time() - last_req
+            diff = time.time() - otp_last_request.get(key, 0)
             if diff < OTP_COOLDOWN:
-                wait = int(OTP_COOLDOWN - diff) + 1
-                send(m.chat.id,
-                     f"⏳ ℙ𝕝𝖊𝖆𝖘𝖊 𝕨𝖆𝖎𝖙 <b>{wait}s</b> 𝕓𝖊𝖋𝖔𝖗𝖊 𝕣𝖊𝖖𝖚𝖊𝖘𝖙𝖎𝖓𝖌 𝕒𝖓𝖔𝖙𝖍𝖊𝖗 𝕆𝕋ℙ 𝖋𝖔𝖗 𝖙𝖍𝖎𝖘 𝖓𝖚𝖒𝖇𝖊𝖗.",
-                     kb_cancel())
+                send(m.chat.id, f"⏳ Wait <b>{int(OTP_COOLDOWN - diff) + 1}s</b> before retrying.", kb_cancel())
                 return
 
         existing = db_get_account_by_phone(phone)
         if existing and existing["user_id"] != m.chat.id:
-            send(m.chat.id, "❌ 𝕋𝖍𝖎𝖘 𝕟𝖚𝖒𝖇𝖊𝖗 𝕚𝖘 𝕒𝖑𝖗𝖊𝖆𝖉𝖞 𝖑𝖎𝖓𝖐𝖊𝖉 𝖙𝖔 𝖆𝖓𝖔𝖙𝖍𝖊𝖗 𝖚𝖘𝖊𝖗.", kb_main(m.chat.id))
+            send(m.chat.id, "❌ Number already linked to another user.", kb_main(m.chat.id))
             clear_pending(m.chat.id)
             return
 
-        s = requests.Session(); s.trust_env = False
-        tmp = {"device_id": str(uuid.uuid4())}
-        try:
-            r = s.post(API_BASE + "/loyalty/public/otp/",
-                       headers=build_headers(tmp),
-                       json={"phone": phone}, timeout=20,
-                       proxies={"http": None, "https": None})
-            log(f"OTP request {phone}: {r.status_code}")
-            if r.status_code != 200:
-                send(m.chat.id, f"❌ OTP request failed: HTTP {r.status_code}", kb_main(m.chat.id))
-                clear_pending(m.chat.id)
-                return
-        except Exception as e:
-            send(m.chat.id, f"❌ OTP request error: {e}", kb_main(m.chat.id))
+        s = requests.Session()
+        s.trust_env = False
+        r = next_action_post(s, "/login", ACTION_OTP_SEND, STATE_TREE_LOGIN, [phone])
+        log(f"OTP send {phone}: {r.get('_http')} ok={r.get('ok')}")
+        if r.get("_http") != 200 or (isinstance(r, dict) and r.get("ok") is False):
+            send(m.chat.id, f"❌ OTP request failed: {str(r.get('message') or r.get('_http'))[:80]}", kb_main(m.chat.id))
             clear_pending(m.chat.id)
             return
 
         with otp_cooldown_lock:
             otp_last_request[key] = time.time()
-
         with pending_lock:
             pending[m.chat.id] = {
                 "stage": "otp",
                 "phone": phone,
-                "device_id": tmp["device_id"],
+                "device_id": str(uuid.uuid4()),
                 "ts": time.time(),
             }
-        send(m.chat.id,
-             "╭──────────────────────╮\n"
-             f"  📩 {ufont('OTP Sent')}\n"
-             "╰──────────────────────╯\n\n"
-             f"📱 To : <code>{mask_phone(phone)}</code>\n"
-             "🔢 Reply with the <b>4-digit OTP</b>:",
-             kb_cancel())
+        send(m.chat.id, f"📩 OTP sent to <code>{mask_phone(phone)}</code>.\n🔢 Reply with the <b>4-digit OTP</b>:", kb_cancel())
         return
 
     if stage == "otp":
@@ -1228,52 +1112,36 @@ def handle_text(m):
         phone = st.get("phone")
         device_id = st.get("device_id")
         if not phone or not (4 <= len(otp) <= 8):
-            send(m.chat.id, "❌ 𝕀𝕟𝕧𝕒𝕝𝖎𝖉 𝕆𝕋ℙ.\nSend the 4-digit code or tap Cancel.", kb_cancel())
+            send(m.chat.id, "❌ Invalid OTP.", kb_cancel())
             return
-        s = requests.Session(); s.trust_env = False
-        tmp = {"device_id": device_id}
-        try:
-            r = s.post(API_BASE + "/loyalty/public/verify/",
-                       headers=build_headers(tmp),
-                       json={"phone": phone, "otp": otp, "consent": True}, timeout=20,
-                       proxies={"http": None, "https": None})
-            j = r.json()
-            log(f"OTP verify {phone}: {r.status_code} {str(j)[:120]}")
-            if not j.get("success") or not (j.get("data") or {}).get("token"):
-                send(m.chat.id, "❌ 𝕍𝖊𝖗𝖎𝖋𝖎𝖈𝖆𝖙𝖎𝖔𝖓 𝖋𝖆𝖎𝖑𝖊𝖉.", kb_main(m.chat.id))
-                clear_pending(m.chat.id)
-                return
-            token = j["data"]["token"]
-        except Exception as e:
-            send(m.chat.id, f"❌ Verify error: {e}", kb_main(m.chat.id))
+
+        s = requests.Session()
+        s.trust_env = False
+        r = next_action_post(s, "/login", ACTION_OTP_VERIFY, STATE_TREE_LOGIN, [phone, otp, True, None])
+        log(f"OTP verify {phone}: {r.get('_http')} ok={r.get('ok')}")
+        cookies = r.get("_cookies") or []
+        tok_cookie = next((c["value"] for c in cookies if c["name"] == "loyalty_token"), "")
+        dev_cookie = next((c["value"] for c in cookies if c["name"] == "loyalty_device"), device_id)
+
+        if not tok_cookie and (not r or r.get("ok") is False):
+            send(m.chat.id, "❌ Verification failed.", kb_main(m.chat.id))
             clear_pending(m.chat.id)
             return
 
-        cookies = [{"name": c.name, "value": c.value, "domain": c.domain, "path": c.path}
-                   for c in s.cookies]
-        ok, res = db_add_or_update_account(m.chat.id, phone, token, cookies, device_id)
+        ok, res = db_add_or_update_account(m.chat.id, phone, tok_cookie, cookies, dev_cookie)
         if not ok:
             send(m.chat.id, f"❌ {res}", kb_main(m.chat.id))
             clear_pending(m.chat.id)
             return
 
-        acc = db_get_account(res)
-        bal, _ = fetch_balance(acc)
-        if bal is not None:
-            db_update_balance(res, bal)
         total = len(db_get_accounts_by_user(m.chat.id))
         clear_pending(m.chat.id)
         send(m.chat.id,
-             "╔══════════════════════╗\n"
-             f"  ✅ {ufont('Login Successful')}\n"
-             "╚══════════════════════╝\n\n"
-             f"📱 𝕹𝖚𝖒𝖇𝖊𝖗 : <code>{mask_phone(phone)}</code>\n"
-             f"💳 𝔹𝕒𝖑𝕒𝖓𝖈𝖊 : <b>{(bal if bal is not None else 0):.0f} pts</b>\n"
-             f"⏯ 𝔸𝕦𝖙𝕡𝕝𝖆𝖞 : <b>🟢 𝕆ℕ</b>\n"
-             f"📊 𝕋𝕠𝖙𝖆𝖑 𝖓𝖚𝖒𝖇𝖊𝖗𝖘 : <b>{total}</b>\n\n"
-             "✨ <i>Plays run in 11-minute user slots sequentially.</i>",
+             f"✅ {ufont('Login Successful')}\n\n"
+             f"📱 <code>{mask_phone(phone)}</code>\n"
+             f"⏯ Autoplay: <b>🟢 ON</b>\n"
+             f"📊 Total numbers: <b>{total}</b>",
              kb_main(m.chat.id))
-        return
 
 # ═══════════════════════════ MAIN ═════════════════════════════
 def main():
@@ -1284,7 +1152,6 @@ def main():
     t = threading.Thread(target=worker_loop, daemon=True)
     t.start()
     log(f"Bot polling started — DB={DB_PATH}")
-    log(f"Admin IDs: {sorted(ADMIN_IDS)}")
     bot.infinity_polling(timeout=25, long_polling_timeout=15, skip_pending=True)
 
 if __name__ == "__main__":
