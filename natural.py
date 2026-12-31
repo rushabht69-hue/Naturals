@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """
-Naturals First — Santa Catch 24/7 Multi-User Telegram Bot (Next.js Server Actions v2)
-- Updated for rewards.naturalicecreams.in Next.js Server Actions
-- 30–50 second random gap per play
-- Includes game_version: 2 and synthetic 60Hz movement trace
-- Multi-account per Telegram chat, sequential user-block scheduling
+Naturals First — Santa Catch 24/7 Multi-User Telegram Bot (Final Fixed v2)
+- Keeps original UI, SQLite schema, user-block scheduling, Global Stats, Remove UI
+- Uses exact Next.js Server Actions + embedded Santa Catch v2 Simulator & Solver (H=12)
+- 30–50 second random wait gap per play
+- Safe retryAfter parsing
 """
 
 import os
 import re
 import sys
+import gzip
+import math
 import json
 import time
 import uuid
-import math
 import random
 import sqlite3
 import threading
@@ -31,12 +32,13 @@ BOT_TOKEN = os.environ.get(
 )
 
 WEB_ORIGIN = "https://rewards.naturalicecreams.in"
+LOYALTY_DOMAIN = "rewards.naturalicecreams.in"
 
-# Next.js Server Action hashes (captured 2026-12-31)
+# Next.js Server Action hashes
 ACTION_OTP_SEND    = "4024330a23d0446df658ea4110c0e09576eb457900"
 ACTION_OTP_VERIFY  = "78f62f260d65ebee7fcdcdf6f2dab8df7887f9996f"
-ACTION_GAME_START  = "00fedc5343ae67308eccb67274cdb3581025906338"
-ACTION_GAME_SUBMIT = "40c446939f8f8f7f1b839e861e9d4af703a1af6bb9"
+ACTION_GAME_START  = os.environ.get("NEXT_START_ACTION", "00fedc5343ae67308eccb67274cdb3581025906338").strip()
+ACTION_GAME_SUBMIT = os.environ.get("NEXT_SUBMIT_ACTION", "40c446939f8f8f7f1b839e861e9d4af703a1af6bb9").strip()
 
 STATE_TREE_LOGIN = (
     '%5B%22%22%2C%7B%22children%22%3A%5B%22login%22%2C%7B%22children%22%3A%5B'
@@ -50,9 +52,11 @@ STATE_TREE_GAME = (
     '%7D%2Cnull%2Cnull%2C98%5D%7D%2Cnull%2Cnull%2C66%5D%7D%2Cnull%2Cnull%2C18%5D'
 )
 
-MIN_SCORE     = 100
+# Legacy Famepilot base for balance check
+LEGACY_API_BASE = "https://api.famepilot.com"
+
 HOURLY_LIMIT  = 10
-PLAY_WAIT_MIN = 30.0   # 30–50s random gap per play
+PLAY_WAIT_MIN = 30.0
 PLAY_WAIT_MAX = 50.0
 OTP_COOLDOWN  = 20
 
@@ -76,22 +80,23 @@ elif os.path.isdir("/data") and os.access("/data", os.W_OK):
 else:
     DB_PATH = "naturals_bot.db"
 
-HEADERS_BASE = {
+DEFAULT_UA = (
+    "Mozilla/5.0 (Linux; Android 16; RMX3998 Build/BP2A.250605.015) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.8154.107 Mobile Safari/537.36"
+)
+
+HEADERS_NEXT_BASE = {
+    "Host": LOYALTY_DOMAIN,
+    "User-Agent": DEFAULT_UA,
     "Accept": "text/x-component",
-    "Accept-Language": "en-IN,en-GB;q=0.9,en-US;q=0.8,en;q=0.7",
-    "Connection": "keep-alive",
     "Content-Type": "text/plain;charset=UTF-8",
     "Origin": WEB_ORIGIN,
-    "Sec-Fetch-Dest": "empty",
-    "Sec-Fetch-Mode": "cors",
+    "Referer": f"{WEB_ORIGIN}/play/game",
+    "X-Requested-With": "mark.via.gp",
     "Sec-Fetch-Site": "same-origin",
-    "User-Agent": (
-        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/158.0.0.0 Mobile Safari/537.36"
-    ),
-    "sec-ch-ua": '"Chromium";v="158", "Google Chrome";v="158", "Not/A)Brand";v="99"',
-    "sec-ch-ua-mobile": "?1",
-    "sec-ch-ua-platform": '"Android"',
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Dest": "empty",
+    "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
 }
 
 def log(msg):
@@ -386,8 +391,56 @@ def db_global_stats():
         "per_user": [dict(r) for r in user_rows],
     }
 
-# ═══════════════════════════ NEXT.JS SERVER ACTIONS ═══════════
+# ═══════════════════════════ HELPERS & PARSERS ════════════════
+def parse_retry_after(val, default: int = 0) -> int:
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        return max(0, int(val))
+    s = str(val).strip()
+    if not s or s.startswith("$") or s.lower() in ("none", "null", "undefined"):
+        return default
+    try:
+        return max(0, int(float(s)))
+    except ValueError:
+        return default
+
+def decode_response_text(res: requests.Response) -> str:
+    raw = res.content or b""
+    enc = (res.headers.get("Content-Encoding") or "").lower()
+    if "gzip" in enc or raw[:2] == b"\x1f\x8b":
+        try:
+            raw = gzip.decompress(raw)
+        except Exception:
+            pass
+    return raw.decode("utf-8", errors="replace")
+
+def parse_rsc_data(text: str):
+    if not text:
+        return None
+    for line in text.splitlines():
+        m = re.match(r"^\d+:(.*)$", line.strip())
+        if not m:
+            continue
+        try:
+            obj = json.loads(m.group(1))
+            if isinstance(obj, dict) and ("ok" in obj or "data" in obj or "code" in obj):
+                return obj
+        except Exception:
+            pass
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    return None
+
 def build_cookie_header(acc):
+    token = acc.get("token") or ""
+    dev = acc.get("device_id") or ""
+    if token and dev:
+        return f"loyalty_device={dev}; loyalty_token={token}"
     parts = []
     cookies_raw = acc.get("cookies")
     if cookies_raw:
@@ -399,56 +452,22 @@ def build_cookie_header(acc):
                         parts.append(f"{c['name']}={c['value']}")
         except Exception:
             pass
-    if not any(p.startswith("loyalty_token=") for p in parts) and acc.get("token"):
-        parts.append(f"loyalty_token={acc['token']}")
-    if not any(p.startswith("loyalty_device=") for p in parts) and acc.get("device_id"):
-        parts.append(f"loyalty_device={acc['device_id']}")
     return "; ".join(parts)
-
-def parse_rsc_response(text):
-    """
-    Parse Next.js RSC response like:
-    0:{"a":"$@1","q":"","i":false,"b":"..."}
-    1:{"ok":true,"data":{...}}
-    Returns the parsed dict for line '1:' (or last JSON line).
-    """
-    result = None
-    for line in (text or "").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        m = re.match(r'^(\d+):(.*)$', line)
-        if m:
-            idx, body = m.group(1), m.group(2).strip()
-            if idx == "1" and (body.startswith("{") or body.startswith("[")):
-                try:
-                    return json.loads(body)
-                except Exception:
-                    pass
-            elif body.startswith("{"):
-                try:
-                    parsed = json.loads(body)
-                    if isinstance(parsed, dict) and ("ok" in parsed or "data" in parsed or "code" in parsed):
-                        result = parsed
-                except Exception:
-                    pass
-    if result is not None:
-        return result
-    return {"ok": False, "_raw": (text or "")[:300]}
 
 def next_action_post(session, path, action_hash, state_tree, payload_obj, acc=None, timeout=25):
     url = WEB_ORIGIN + path
-    headers = dict(HEADERS_BASE)
+    headers = dict(HEADERS_NEXT_BASE)
+    headers["Referer"] = url
     headers["next-action"] = action_hash
     headers["next-router-state-tree"] = state_tree
     if acc:
         cookie_hdr = build_cookie_header(acc)
         if cookie_hdr:
             headers["Cookie"] = cookie_hdr
-    body_str = json.dumps(payload_obj, separators=(",", ":"))
+    body_bytes = json.dumps(payload_obj, separators=(",", ":")).encode("utf-8")
     for attempt in range(1, 4):
         try:
-            r = session.post(url, headers=headers, data=body_str, timeout=timeout,
+            r = session.post(url, headers=headers, data=body_bytes, timeout=timeout,
                              proxies={"http": None, "https": None})
             if r.status_code == 429 and attempt < 3:
                 time.sleep(2.0 * attempt + random.uniform(0, 0.5))
@@ -456,19 +475,44 @@ def next_action_post(session, path, action_hash, state_tree, payload_obj, acc=No
             if r.status_code in (500, 502, 503, 504) and attempt < 3:
                 time.sleep(1.5 * attempt)
                 continue
-            parsed = parse_rsc_response(r.text)
-            if isinstance(parsed, dict):
-                parsed["_http"] = r.status_code
-                parsed["_cookies"] = [
-                    {"name": c.name, "value": c.value, "domain": c.domain, "path": c.path}
-                    for c in session.cookies
-                ]
+            text = decode_response_text(r)
+            parsed = parse_rsc_data(text)
+            if not isinstance(parsed, dict):
+                return {"ok": False, "code": "unreadable_response", "_http": r.status_code, "message": text[:200]}
+            parsed["_http"] = r.status_code
+            parsed["_cookies"] = [
+                {"name": c.name, "value": c.value, "domain": c.domain, "path": c.path}
+                for c in session.cookies
+            ]
             return parsed
         except Exception as e:
             if attempt == 3:
-                return {"ok": False, "_http": 0, "_error": str(e)[:160]}
+                return {"ok": False, "code": "network", "_http": 0, "message": str(e)[:160]}
             time.sleep(1.2 * attempt)
-    return {"ok": False, "_http": 0, "_error": "max retries"}
+    return {"ok": False, "code": "network", "_http": 0, "message": "max retries"}
+
+def fetch_balance_legacy(acc):
+    headers = {
+        "Content-Type": "application/json",
+        "X-Loyalty-Domain": LOYALTY_DOMAIN,
+        "X-Device-Id": acc.get("device_id") or "",
+        "Accept": "application/json, text/x-component",
+        "Origin": WEB_ORIGIN,
+        "Referer": WEB_ORIGIN + "/",
+        "User-Agent": DEFAULT_UA,
+    }
+    if acc.get("token"):
+        headers["Authorization"] = f"Bearer {acc['token']}"
+    try:
+        r = requests.get(f"{LEGACY_API_BASE}/loyalty/public/home/", headers=headers, timeout=20,
+                         proxies={"http": None, "https": None})
+        d = r.json()
+        if d.get("success"):
+            bal = float(((d.get("data") or {}).get("points") or {}).get("balance", 0) or 0)
+            return bal, d.get("data")
+    except Exception:
+        pass
+    return None, None
 
 def is_auth_error(resp):
     if not isinstance(resp, dict):
@@ -477,67 +521,293 @@ def is_auth_error(resp):
         return True
     code = str(resp.get("code") or "").lower()
     msg = str(resp.get("message") or "").lower()
-    if any(x in code for x in ("unauth", "token_expired", "invalid_token", "session_expired", "login_required")):
+    if any(x in code for x in ("unauth", "token_expired", "token_invalid", "invalid_token", "session_expired", "login_required")):
         return True
     if any(x in msg for x in ("unauthorized", "token expired", "invalid token", "login again", "session expired")):
         return True
     return False
 
-def generate_smooth_trace(total_ticks=1800):
-    """Generate a plausible 60Hz horizontal movement trace [tick, x]."""
-    moves = []
-    x = random.randint(-12, 12)
-    target = random.randint(-380, 380)
-    tick = 0
-    while tick < total_ticks:
-        if abs(target - x) < 18 or random.random() < 0.03:
-            target = random.randint(-415, 375)
-        step = max(-26, min(26, int((target - x) * random.uniform(0.08, 0.22))))
-        if step == 0:
-            tick += random.randint(2, 12)
-            continue
-        x = max(-420, min(380, x + step))
-        moves.append([tick, x])
-        tick += random.randint(1, 2)
-    return {"v": 1, "moves": moves}
+# ═══════════════════════════ REAL SANTA CATCH v2 SIMULATOR ════
+def _i32(x):
+    x &= 0xFFFFFFFF
+    return x - 0x100000000 if x >= 0x80000000 else x
 
-def generate_plausible_payload(session_tok, cfg, game_version=2, seconds=30, tick_rate=60):
-    cfg = cfg or {}
-    max_stack = int(cfg.get("max_stack", 4) or 4)
-    combo_step = int(cfg.get("combo_step", 4) or 4)
-    pts = cfg.get("points") or {}
-    p_scoop = float(pts.get("scoop", 1))
-    p_gold  = float(pts.get("gold", 2))
-    p_coal  = float(pts.get("coal", -1.5))
-    p_serve = float(pts.get("serve", 10))
+def _u32(x):
+    return x & 0xFFFFFFFF
 
-    serves = random.randint(7, 9)
-    total_catches = serves * max_stack
-    golds = random.randint(2, 4)
-    scoops = max(0, total_catches - golds)
-    coal_hits = random.randint(0, 1)
-    misses = random.randint(16, 26)
-    top_streak = min(random.randint(6, 12), total_catches)
+def _imul(a, b):
+    return _i32(_i32(a) * _i32(b))
 
-    base = scoops * p_scoop + golds * p_gold + serves * p_serve + coal_hits * p_coal
-    combo_bonus = sum(i // combo_step for i in range(top_streak)) + golds * 2
-    score = int(round(base + combo_bonus))
-    if score < MIN_SCORE + 4:
-        score = MIN_SCORE + random.randint(5, 18)
+def _js_round(x):
+    return math.floor(x + 0.5)
 
-    total_ticks = int(seconds * tick_rate)
+def _aT(e):
+    return _js_round(100.0 * e) / 100.0
+
+def _lerp(a, b, t):
+    return a + (b - a) * t
+
+def _default_config():
     return {
-        "score": score,
-        "scoops": int(scoops),
-        "golds": int(golds),
-        "coal_hits": int(coal_hits),
-        "serves": int(serves),
-        "top_streak": int(top_streak),
-        "misses": int(misses),
-        "session": session_tok,
-        "game_version": int(game_version),
-        "trace": generate_smooth_trace(total_ticks),
+        "version": 0,
+        "points": {"scoop": 1, "gold": 2, "coal": -1.5, "serve": 10},
+        "combo_step": 4, "max_multiplier": 5, "max_stack": 4,
+        "coal_floors_at_zero": True,
+        "spawn": {"coal_chance": .15, "coal_from_s": 3, "gold_chance": .1, "gold_from_s": 5, "gold_speed_mult": 1.25},
+        "rank_thresholds": [20, 45, 80],
     }
+
+def _merge_config(e):
+    aw = _default_config()
+    if not e:
+        return aw
+    out = {**aw, **e}
+    out["points"] = {**aw["points"], **(e.get("points") or {})}
+    out["spawn"] = {**aw["spawn"], **(e.get("spawn") or {})}
+    if not (isinstance(e.get("rank_thresholds"), list) and e.get("rank_thresholds")):
+        out["rank_thresholds"] = aw["rank_thresholds"]
+    return out
+
+class Sim:
+    def __init__(self, seed, seconds=30, tick_rate=60, config=None, demo=False):
+        self.tickRate = tick_rate
+        self.dt = 1.0 / tick_rate
+        self.total = 10**9 if demo else _js_round(seconds * tick_rate)
+        self.cfg = _merge_config(config) if config else _default_config()
+        self.demo = demo
+        self._s = _i32(seed)
+        self.moves = []
+        self.items = []
+        self.tick = 0
+        self.stacked = 0
+        self.spawnT = _js_round((0.5 if demo else 1.2) * tick_rate)
+        self.tally = {
+            "score": 0, "combo": 0, "topStreak": 0, "serves": 0,
+            "catches": 0, "scoops": 0, "golds": 0, "coalHits": 0, "misses": 0,
+        }
+        self.nextId = 0
+
+    def rng(self):
+        s = _i32(self._s + 0x6D2B79F5)
+        self._s = s
+        e = _imul(_i32(s ^ (_u32(s) >> 15)), _i32(1 | s))
+        old = e
+        e2 = _i32(old + _imul(_i32(old ^ (_u32(old) >> 7)), _i32(61 | old)))
+        e3 = _i32(e2 ^ old)
+        return _u32(_i32(e3 ^ (_u32(e3) >> 14))) / 4294967296.0
+
+    @property
+    def done(self):
+        return self.tick >= self.total
+
+    def results(self):
+        t = self.tally
+        return {
+            "score": t["score"], "scoops": t["scoops"], "golds": t["golds"],
+            "coal_hits": t["coalHits"], "serves": t["serves"],
+            "top_streak": t["topStreak"], "misses": t["misses"],
+        }
+
+    def fallen(self, vy, age):
+        return math.floor(vy * age / self.tickRate)
+
+    def spawn_due(self, e, events):
+        self.spawnT -= 1
+        if self.spawnT > 0:
+            return
+        i = self.tick + 1
+        n = 0.3 if self.demo else i / self.total
+        r = self.rng()
+        s = self.rng()
+        arrs = [[self.rng() for _ in range(5)] for _ in range(3)]
+        self.spawnT = _js_round(_lerp(.85, .36, n) * (.8 + .4 * r) * (1.5 if self.demo else 1) * self.tickRate)
+        o = 3 if ((not self.demo) and i > 10 * self.tickRate and s < .18) else 1
+        for arr in arrs[:o]:
+            self.spawn(e, i, arr, events)
+
+    def spawn(self, e, t, arr, events):
+        i, n, r, s, a = arr
+        l = self.cfg["spawn"]
+        h = self.tickRate
+        c = "scoop"
+        if (not self.demo) and t > l["coal_from_s"] * h and i < l["coal_chance"]:
+            c = "coal"
+        elif (not self.demo) and t > l["gold_from_s"] * h and i > 1 - l["gold_chance"]:
+            c = "gold"
+        u = 0.27 if self.demo else t / self.total
+        if n < .4:
+            x = max(-430, min(430, e + _js_round(600 * r) - 300))
+        else:
+            x = _js_round(860 * r) - 430
+        d = {
+            "id": self.nextId, "type": c, "x": x, "y": 1840,
+            "vy": _js_round(_lerp(540, 900, u) * (.9 + .25 * s) * (l["gold_speed_mult"] if c == "gold" else 1)),
+            "ph": 6 * a, "age": 0,
+        }
+        self.nextId += 1
+        self.items.append(d)
+        events.append({"kind": "spawn", "item": d})
+
+    def catch_item(self, item, active, events):
+        n = 0
+        if item["type"] == "coal":
+            if active:
+                tt = self.tally
+                sc = _aT(tt["score"] + self.cfg["points"]["coal"])
+                if self.cfg["coal_floors_at_zero"] and sc < 0:
+                    sc = 0
+                tt["combo"] = 0
+                tt["score"] = sc
+                tt["coalHits"] += 1
+            self.stacked = max(0, self.stacked - 1)
+        else:
+            if active:
+                tt = self.tally
+                combo = tt["combo"] + 1
+                mult = min(1 + math.floor(combo / self.cfg["combo_step"]), self.cfg["max_multiplier"])
+                r = _aT(self.cfg["points"][item["type"]] * mult)
+                tt["combo"] = combo
+                tt["topStreak"] = max(tt["topStreak"], combo)
+                tt["score"] = _aT(tt["score"] + r)
+                tt["catches"] += 1
+                if item["type"] == "scoop":
+                    tt["scoops"] += 1
+                if item["type"] == "gold":
+                    tt["golds"] += 1
+                n = r
+            self.stacked += 1
+        events.append({"kind": "catch", "item": item, "points": n})
+        if self.stacked >= self.cfg["max_stack"]:
+            self.stacked = 0
+            if active:
+                self.tally["serves"] += 1
+                self.tally["score"] = _aT(self.tally["score"] + self.cfg["points"]["serve"])
+            events.append({"kind": "serve"})
+
+    def step(self, e):
+        events = []
+        i = not self.done
+        n = i and not self.demo
+        if i:
+            if (not self.demo) and (not self.moves or e != self.moves[-1][1]):
+                self.moves.append([self.tick, e])
+            self.spawn_due(e, events)
+        for idx in range(len(self.items) - 1, -1, -1):
+            r = self.items[idx]
+            s = r["y"]
+            r["y"] -= self.fallen(r["vy"], r["age"] + 1) - self.fallen(r["vy"], r["age"])
+            r["age"] += 1
+            a = 530 + 85 * self.stacked
+            if s > a and r["y"] <= a and 90 > abs(r["x"] - e):
+                self.items.pop(idx)
+                self.catch_item(r, n, events)
+            elif r["y"] < 45:
+                self.items.pop(idx)
+                if n and r["type"] != "coal":
+                    self.tally["combo"] = 0
+                    self.tally["misses"] += 1
+                events.append({"kind": "miss", "item": r})
+        if i:
+            self.tick += 1
+        return events
+
+def _clone_sim(s):
+    n = Sim.__new__(Sim)
+    n.tickRate = s.tickRate; n.dt = s.dt; n.total = s.total; n.cfg = s.cfg
+    n.demo = s.demo; n._s = s._s
+    n.moves = list(s.moves)
+    n.items = [dict(it) for it in s.items]
+    n.tick = s.tick; n.stacked = s.stacked; n.spawnT = s.spawnT
+    n.tally = dict(s.tally); n.nextId = s.nextId
+    return n
+
+def _cross_eta(s, it):
+    a = 530 + 85 * s.stacked
+    if it["y"] <= a:
+        return None
+    y = it["y"]; age = it["age"]; vy = it["vy"]
+    base = s.fallen(vy, age)
+    k = 1
+    while True:
+        ny = y - (s.fallen(vy, age + k) - base)
+        if ny <= a:
+            return k
+        k += 1
+        if k > 400:
+            return None
+
+def _greedy_step(s, spd):
+    e = s.moves[-1][1] if s.moves else 0
+    a = 530 + 85 * s.stacked
+    crossing = []
+    for it in s.items:
+        ny = it["y"] - (s.fallen(it["vy"], it["age"] + 1) - s.fallen(it["vy"], it["age"]))
+        if it["y"] > a and ny <= a:
+            crossing.append(it)
+    target = None
+    if crossing:
+        non_coal = [it for it in crossing if it["type"] != "coal"]
+        coals = [it for it in crossing if it["type"] == "coal"]
+        if non_coal:
+            non_coal.sort(key=lambda it: 0 if it["type"] == "gold" else 1)
+            tx = non_coal[0]["x"]
+            cand = None
+            for off in (0, 20, -20, 40, -40, 60, -60, 80, -80):
+                ex = max(-430, min(430, tx + off))
+                if abs(ex - tx) < 90 and all(abs(ex - c["x"]) >= 90 for c in coals):
+                    cand = ex; break
+            target = tx if cand is None else cand
+        elif coals:
+            c = coals[0]
+            target = max(-430, min(430, c["x"] + (95 if c["x"] <= 0 else -95)))
+            if abs(target - c["x"]) < 90:
+                target = max(-430, min(430, c["x"] + 95))
+    if target is None:
+        best = None
+        for it in s.items:
+            if it["type"] == "coal":
+                continue
+            eta = _cross_eta(s, it)
+            if eta is not None and (best is None or eta < best[0]):
+                best = (eta, it)
+        target = best[1]["x"] if best is not None else 0
+    d = target - e
+    if d > spd:
+        return e + spd
+    if d < -spd:
+        return e - spd
+    return max(-430, min(430, e + d))
+
+def _eval_cand(s, e, spd, H):
+    c = _clone_sim(s)
+    c.step(e)
+    for _ in range(H):
+        if c.done:
+            break
+        c.step(_greedy_step(c, spd))
+    t = c.tally
+    return t["score"] + 0.25 * t["combo"] - 3.0 * t["misses"]
+
+def _choose_e(s, spd, H=12):
+    e = s.moves[-1][1] if s.moves else 0
+    cands = {e, max(-430, e - spd), min(430, e + spd), max(-430, e - spd // 2), min(430, e + spd // 2)}
+    for it in s.items:
+        tx = max(-430, min(430, it["x"]))
+        if abs(tx - e) <= spd:
+            cands.add(tx)
+        cands.add(max(-430, min(430, e + (spd if tx > e else -spd))))
+    best_e, best_v = e, -1e18
+    for cand in cands:
+        v = _eval_cand(s, cand, spd, H)
+        if v > best_v:
+            best_v, best_e = v, cand
+    return best_e
+
+def gen_builtin_game_result(seed: int, seconds: float = 30.0, tick_rate: int = 60, config: dict = None):
+    s = Sim(int(seed), seconds=seconds, tick_rate=tick_rate, config=config)
+    while not s.done:
+        s.step(_choose_e(s, spd=24, H=12))
+    return s.results(), s.moves
 
 # ═══════════════════════════ TELEGRAM BOT ═════════════════════
 bot = telebot.TeleBot(BOT_TOKEN, parse_mode="HTML")
@@ -586,8 +856,7 @@ def edit_msg(chat_id, msg_id, text):
     if not msg_id:
         return
     try:
-        bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
-                              disable_web_page_preview=True)
+        bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id, disable_web_page_preview=True)
     except Exception:
         pass
 
@@ -631,7 +900,7 @@ def format_account_stats(acc):
         "────────────────────────\n"
         f"💳 𝔹𝕒𝕝𝕒𝕟𝕔𝕖 : <b>{bal:.0f} pts</b> <i>(₹{bal/100:.2f})</i>\n"
         f"🏆 𝕮𝖑𝖆𝖎𝖒𝖊𝖉 𝕓𝕠𝖙 : <b>{claimed:.0f} pts</b> <i>(₹{claimed/100:.2f})</i>\n"
-        f"🕒 𝕃𝕒𝕤𝖙 𝟝𝖍 : <b>{claimed_5h:.0f} pts</b> <i>(₹{claimed_5h/100:.2f})</i>\n"
+        f"🕒 𝕃𝕒𝖘𝖙 𝟝𝖍 : <b>{claimed_5h:.0f} pts</b> <i>(₹{claimed_5h/100:.2f})</i>\n"
         "────────────────────────\n"
         f"⏱ 𝕳𝖔𝖚𝖗𝖑𝖞 : {bar} <b>{used_hr}/{HOURLY_LIMIT}</b>\n"
         f"{reset_txt}"
@@ -653,8 +922,7 @@ def update_account_status(acc, text):
     )
     if msg_id:
         try:
-            bot.edit_message_text(body, chat_id=user_id, message_id=msg_id,
-                                  disable_web_page_preview=True)
+            bot.edit_message_text(body, chat_id=user_id, message_id=msg_id, disable_web_page_preview=True)
             return
         except Exception:
             pass
@@ -706,13 +974,16 @@ def fn_refresh(m):
         return
     lines = []
     for acc in accounts:
-        bal = float(acc.get("balance") or 0)
+        bal, _ = fetch_balance_legacy(acc)
+        if bal is not None:
+            db_update_balance(acc["id"], bal)
+        else:
+            bal = float(acc.get("balance") or 0)
         lines.append(f"📱 {mask_phone(acc.get('phone'))}: <b>{bal:.0f} pts</b> <i>(₹{bal/100:.2f})</i>")
     send(m.chat.id,
          "╭──────────────────────╮\n"
-         f"  🔄 {ufont('Balance Summary')}\n"
-         "╰──────────────────────╯\n\n" + "\n".join(lines) +
-         "\n\n<i>Balances update automatically after each play.</i>",
+         f"  🔄 {ufont('Balance Updated')}\n"
+         "╰──────────────────────╯\n\n" + "\n".join(lines),
          kb_main(m.chat.id))
 
 def fn_toggle(m):
@@ -864,14 +1135,19 @@ def process_one_play(account_id):
             break
         code = str((st or {}).get("code") or "").lower()
         msg = str((st or {}).get("message") or "").lower()
+        ra = parse_retry_after((st or {}).get("retryAfter"), default=0)
+        if ra > 0:
+            db_set_cooldown(account_id, ra + 2)
+            update_account_status(acc, f"⏸ Retry after {ra + 2}s...")
+            return False
         if any(x in code for x in ("session", "active", "already")) or "session" in msg:
             log(f"acc {account_id} start retry {attempt}: {code} {msg[:60]}")
             update_account_status(acc, f"⚠️ Start retry {attempt}... waiting 35s")
             time.sleep(35)
             continue
-        if (st or {}).get("_http") == 429 or "limit" in msg:
+        if (st or {}).get("_http") == 429 or "limit" in msg or "plays for this hour" in msg:
             db_set_cooldown(account_id, 300)
-            update_account_status(acc, "⏸ Limit reached. Cooldown 5m.")
+            update_account_status(acc, "⏸ Hourly limit reached. Cooldown 5m.")
             return False
         log(f"acc {account_id} start fail: {str(st)[:180]}")
         time.sleep(3)
@@ -882,31 +1158,49 @@ def process_one_play(account_id):
     d = st.get("data") or {}
     tok = d.get("session")
     cfg = d.get("config") or {}
-    seconds = int(d.get("seconds", 30) or 30)
+    seconds = float(d.get("seconds", 30) or 30)
     tick_rate = int(d.get("tick_rate", 60) or 60)
     game_version = int(d.get("game_version", 2) or 2)
+    seed = int(d.get("seed", 0) or 0)
     if not tok:
         log(f"acc {account_id} start missing session token")
         return False
 
-    # 2. Random 30–50s wait so score submission looks natural
-    wait_s = random.uniform(PLAY_WAIT_MIN, PLAY_WAIT_MAX)
+    # 2. Simulate exact v2 game using seed + solver (H=12)
+    t0 = time.monotonic()
+    res_stats, moves = gen_builtin_game_result(seed, seconds=seconds, tick_rate=tick_rate, config=cfg)
+    sim_elapsed = time.monotonic() - t0
+
+    # Random 30–50s total gap per play
+    target_wait = random.uniform(PLAY_WAIT_MIN, PLAY_WAIT_MAX)
+    wait_s = max(1.0, target_wait - sim_elapsed)
+
     used = db_plays_last_hour(account_id)
     update_account_status(
         acc,
-        f"🎮 Playing...\n⏱ Hourly: {progress_bar(used, HOURLY_LIMIT)} {used}/{HOURLY_LIMIT}\n"
+        f"🎮 Playing (sim score {res_stats['score']}, {len(moves)} moves)...\n"
+        f"⏱ Hourly: {progress_bar(used, HOURLY_LIMIT)} {used}/{HOURLY_LIMIT}\n"
         f"⏳ Waiting {wait_s:.1f}s before submit..."
     )
     time.sleep(wait_s)
 
-    # 3. Submit Score with v2 trace
-    payload = generate_plausible_payload(tok, cfg, game_version=game_version,
-                                         seconds=seconds, tick_rate=tick_rate)
+    # 3. Submit Score with exact trace
+    payload = {
+        **res_stats,
+        "session": tok,
+        "game_version": game_version,
+        "trace": {"v": 1, "moves": moves},
+    }
     res = next_action_post(s, "/play/game", ACTION_GAME_SUBMIT, STATE_TREE_GAME, [payload], acc=acc)
 
-    if isinstance(res, dict) and not res.get("ok") and str(res.get("code") or "").lower() == "too_fast":
-        time.sleep(3.0 + random.uniform(0.5, 2.0))
-        res = next_action_post(s, "/play/game", ACTION_GAME_SUBMIT, STATE_TREE_GAME, [payload], acc=acc)
+    if isinstance(res, dict) and not res.get("ok"):
+        ra = parse_retry_after(res.get("retryAfter"), default=0)
+        if ra > 0:
+            time.sleep(ra + 2)
+            res = next_action_post(s, "/play/game", ACTION_GAME_SUBMIT, STATE_TREE_GAME, [payload], acc=acc)
+        elif str(res.get("code") or "").lower() == "too_fast":
+            time.sleep(3.0 + random.uniform(0.5, 2.0))
+            res = next_action_post(s, "/play/game", ACTION_GAME_SUBMIT, STATE_TREE_GAME, [payload], acc=acc)
 
     if is_auth_error(res):
         if db_mark_session_invalid(account_id, "play auth error", expected_token=token_snapshot):
@@ -915,25 +1209,25 @@ def process_one_play(account_id):
 
     if res and res.get("ok"):
         dd = res.get("data") or {}
-        pts = float(dd.get("points", dd.get("earned", 0)) or 0)
-        new_bal = dd.get("balance")
+        pts = float(dd.get("points", 0) or 0)
         db_add_claimed(account_id, pts)
-        db_log_play(account_id, user_id, phone, payload["score"], pts, "ok")
-        if new_bal is not None:
-            db_update_balance(account_id, float(new_bal))
+        db_log_play(account_id, user_id, phone, res_stats["score"], pts, "ok")
+        bal, _ = fetch_balance_legacy(acc)
+        if bal is not None:
+            db_update_balance(account_id, bal)
         else:
             db_update_balance(account_id, float(acc.get("balance") or 0) + pts)
         used_after = db_plays_last_hour(account_id)
         update_account_status(
             acc,
-            f"✅ Play ok • score {payload['score']} • +{pts:.0f} pts (wait {wait_s:.1f}s)\n"
+            f"✅ Play ok • score {res_stats['score']} • +{pts:.0f} pts\n"
             f"⏱ Hourly: {progress_bar(used_after, HOURLY_LIMIT)} {used_after}/{HOURLY_LIMIT}"
         )
         return True
     else:
         code = str((res or {}).get("code") or "").lower()
         msg = str((res or {}).get("message") or "").lower()
-        db_log_play(account_id, user_id, phone, payload["score"], 0, code or "fail")
+        db_log_play(account_id, user_id, phone, res_stats["score"], 0, code or "fail")
         log(f"acc {account_id} submit fail: {code} {msg[:100]}")
         if code in ("already_played", "limit_reached") or "limit" in msg or "come back" in msg:
             db_set_cooldown(account_id, 300)
@@ -962,7 +1256,7 @@ def _why_skip(acc_id):
     return None
 
 def worker_loop():
-    log("Worker loop started (Next.js Server Actions v2, 30–50s gap)")
+    log("Worker loop started (Exact Sim v2 + H=12, 30–50s random gap)")
     last_skip_log = 0
     while True:
         try:
@@ -1037,7 +1331,7 @@ def cmd_start(m):
          "╔══════════════════════╗\n"
          f"  🍦 {ufont('Naturals Santa Catch Bot')}\n"
          "╚══════════════════════╝\n\n"
-         "🎄 Updated for Next.js Server Actions v2.\n"
+         "🎄 Updated with exact Santa Catch v2 Simulator & Solver.\n"
          f"⏱ Random gap: <b>{int(PLAY_WAIT_MIN)}–{int(PLAY_WAIT_MAX)}s</b> per play.\n\n"
          f"• {BTN_STATS}\n• {BTN_LOGIN}\n• {BTN_REFRESH}\n• {BTN_AUTO}\n• {BTN_REMOVE}",
          kb_main(m.chat.id))
@@ -1134,11 +1428,16 @@ def handle_text(m):
             clear_pending(m.chat.id)
             return
 
+        acc = db_get_account(res)
+        bal, _ = fetch_balance_legacy(acc)
+        if bal is not None:
+            db_update_balance(res, bal)
         total = len(db_get_accounts_by_user(m.chat.id))
         clear_pending(m.chat.id)
         send(m.chat.id,
              f"✅ {ufont('Login Successful')}\n\n"
              f"📱 <code>{mask_phone(phone)}</code>\n"
+             f"💳 Balance: <b>{(bal if bal is not None else 0):.0f} pts</b>\n"
              f"⏯ Autoplay: <b>🟢 ON</b>\n"
              f"📊 Total numbers: <b>{total}</b>",
              kb_main(m.chat.id))
